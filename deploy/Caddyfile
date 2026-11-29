@@ -1,0 +1,5 @@
+# Caddy gets and renews the https certificate by itself. Point your domain's A record at this server first.
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:8787
+}
