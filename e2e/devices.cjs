@@ -11,6 +11,7 @@ const check = (n, ok, extra = '') => { global.fails = (global.fails || 0) + (ok 
 async function setup(p, url) {
   await p.goto(url);
   await p.getByLabel(/^Hotel name/).fill('Imo Grand');
+  await p.getByLabel(/^Setup code/).fill('devices-setup-code');
   await p.getByLabel(/^Your name/).fill('Chioma');
   await p.getByLabel(/^PIN/).fill('4821');
   await p.getByRole('button', { name: 'Create hotel' }).click();
@@ -38,11 +39,11 @@ async function smallTargets(p, label, min = 44) {
 }
 
 (async () => {
-  const server = spawn('node', ['server/index.mjs'], { env: { ...process.env, PORT, DB_FILE: DB, PUBLIC_URL: `http://localhost:${PORT}` } });
+  const server = spawn('node', ['server/index.mjs'], { env: { ...process.env, PORT, DB_FILE: DB, SETUP_TOKEN: 'devices-setup-code', PUBLIC_URL: `http://localhost:${PORT}` } });
   server.stderr.on('data', (d) => { if (!/Experimental|trace-warnings/.test(String(d))) process.stdout.write('[server!] ' + d); });
   await new Promise((r) => setTimeout(r, 1500));
   const url = `http://localhost:${PORT}`;
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
 
   // --- iPad (Safari UA + viewport), portrait and landscape
   for (const [name, dev] of [['iPad (gen 7) portrait', devices['iPad (gen 7)']], ['iPad (gen 7) landscape', devices['iPad (gen 7) landscape']]]) {

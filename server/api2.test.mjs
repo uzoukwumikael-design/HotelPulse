@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 let base, srv, cal, wa, owner, fd;
 const waCalls = [];
 let calText = '';
+let waDelayMs = 0;
 
 const call = async (path, { method = 'GET', body, token } = {}) => {
   const r = await fetch(base + path, {
@@ -29,12 +30,16 @@ beforeAll(async () => {
     req.on('data', (c) => (d += c));
     req.on('end', () => {
       waCalls.push({ url: req.url, auth: req.headers.authorization, body: JSON.parse(d) });
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ messages: [{ id: 'wamid.TEST' }] }));
+      const reply = () => {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ messages: [{ id: 'wamid.TEST' }] }));
+      };
+      if (waDelayMs) setTimeout(reply, waDelayMs); else reply();
     });
   });
   await Promise.all([cal, wa].map((s) => new Promise((r) => s.listen(0, r))));
   process.env.DB_FILE = ':memory:';
+  process.env.SETUP_TOKEN = 'test-setup-code';
   process.env.ICAL_ALLOW_PRIVATE = '1';
   process.env.WHATSAPP_TOKEN = 'wa-token';
   process.env.WHATSAPP_PHONE_ID = '555';
@@ -44,7 +49,7 @@ beforeAll(async () => {
   srv = (await import('./index.mjs')).server;
   await new Promise((r) => srv.listen(0, r));
   base = `http://127.0.0.1:${srv.address().port}`;
-  owner = (await call('/api/setup', { method: 'POST', body: { hotel: 'Test Hotel', name: 'Chioma', pin: '4821' } })).body.token;
+  owner = (await call('/api/setup', { method: 'POST', body: { hotel: 'Test Hotel', name: 'Chioma', pin: '4821', setupToken: 'test-setup-code' } })).body.token;
   await call('/api/users', { method: 'POST', token: owner, body: { name: 'Emeka', role: 'frontdesk', pin: '1357' } });
   fd = (await call('/api/login', { method: 'POST', body: { name: 'Emeka', pin: '1357' } })).body.token;
   await call('/api/sync/push', { method: 'POST', token: owner, body: { ops: [{ tbl: 'rooms', rec: room }, { tbl: 'guests', rec: guest }, { tbl: 'bookings', rec: booking }, { tbl: 'bookings', rec: cancelled }] } });
@@ -102,10 +107,13 @@ describe('calendar export and import', () => {
     expect(r.ok).toBe(false);
   });
   it('front desk cannot write config records', async () => {
-    const r = await call('/api/sync/push', { method: 'POST', token: fd, body: { ops: [{ tbl: 'config', rec: { id: 'tax', vatPct: 0, updatedAt: 99 } }] } });
+    const tax = { id: 'tax', mode: 'inclusive', vatPct: 7.5, servicePct: 5, tin: 'TIN-1', updatedAt: 99 };
+    const r = await call('/api/sync/push', { method: 'POST', token: fd, body: { ops: [{ tbl: 'config', rec: { ...tax, updatedAt: 98 } }] } });
     expect(r.body.denied).toBe(1);
-    const o = await call('/api/sync/push', { method: 'POST', token: owner, body: { ops: [{ tbl: 'config', rec: { id: 'tax', vatPct: 7.5, updatedAt: 99 } }] } });
+    const o = await call('/api/sync/push', { method: 'POST', token: owner, body: { ops: [{ tbl: 'config', rec: tax }] } });
     expect(o.body.applied).toBe(1);
+    const stored = (await call('/api/sync/pull?since=0', { token: owner })).body.changes.filter((c) => c.tbl === 'config' && c.rec.id === 'tax').pop().rec;
+    expect(stored).toMatchObject({ mode: 'inclusive', vatPct: 7.5, servicePct: 5, tin: 'TIN-1' });
   });
 });
 
@@ -119,6 +127,22 @@ describe('WhatsApp Cloud API channel', () => {
     expect(waCalls[0].auth).toBe('Bearer wa-token');
     expect(waCalls[0].body.template.name).toBe('payment_receipt');
     const stored = (await call('/api/sync/pull?since=0', { token: owner })).body.changes.filter((c) => c.tbl === 'messages' && c.rec.id === 'm1').pop();
+    expect(stored.rec.status).toBe('sent');
+  });
+  it('sends once when the same queued message is pushed twice at the same time', async () => {
+    const msg = { id: 'm-dup', bookingId: 'bk-1', channel: 'wa-api', direction: 'out', kind: 'receipt', params: { guest: 'Ada', amount: '₦25,000' }, to: '2348031234567', body: 'receipt', status: 'queued', author: 'Emeka', updatedAt: 200 };
+    // Slow provider response so the duplicate request arrives while the first send is still in flight.
+    waDelayMs = 120;
+    const before = waCalls.length;
+    const [a, b] = await Promise.all([
+      call('/api/sync/push', { method: 'POST', token: fd, body: { ops: [{ tbl: 'messages', rec: msg }] } }),
+      call('/api/sync/push', { method: 'POST', token: fd, body: { ops: [{ tbl: 'messages', rec: msg }] } }),
+    ]);
+    waDelayMs = 0;
+    expect(waCalls.length - before).toBe(1);
+    expect(a.body.applied + b.body.applied).toBe(1);
+    expect(a.body.stale + b.body.stale).toBe(1);
+    const stored = (await call('/api/sync/pull?since=0', { token: owner })).body.changes.filter((c) => c.tbl === 'messages' && c.rec.id === 'm-dup').pop();
     expect(stored.rec.status).toBe('sent');
   });
   it('marks the message failed when no template exists for the kind', async () => {

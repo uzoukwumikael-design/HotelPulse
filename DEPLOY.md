@@ -15,7 +15,7 @@ node deploy/setup.mjs                                  # asks plain questions an
 docker compose up -d --build
 ```
 One server per hotel is the simplest and keeps each hotel's data separate: repeat this in a new folder on a new server (or a new folder with its own domain and ports if you know Docker).
-Caddy fetches the https certificate by itself. Open `https://hotel.yourdomain.ng`, create the hotel (you become the owner), then add rooms and staff under **Owner**.
+Caddy fetches the https certificate by itself. `deploy/setup.mjs` generates a setup code (`SETUP_TOKEN`) and writes it to `.env`; if you left it empty, the server logs a generated first-run code at first boot (`docker compose logs app`). Open `https://hotel.yourdomain.ng`, enter that code in **Setup code**, create the hotel (you become the owner), then add rooms and staff under **Owner**. After the first owner exists the setup route always answers 409, so the code cannot be used again; keep `.env` private anyway. The setup route allows 10 tries per IP per 10 minutes.
 
 Data lives in the Docker volume `hotel-data` (one SQLite file). Updating later: `git pull && docker compose up -d --build`. Staff devices pick up the new version the next time they open the app online.
 
@@ -62,9 +62,11 @@ Owner > Booking.com and other calendars shows one secret address per room. Paste
 - Keep `.env` private (never commit it). Rotate Paystack and WhatsApp keys if anyone who knew them leaves.
 - Only ports 80 and 443 should be open. Keep the server updated (`apt upgrade`).
 - Guest ID numbers are personal data: set the retention period and use **Remove old guest details** regularly.
+- The server validates every synced record and ledger line before storing it, and treats equal/older `updatedAt` pushes as stale (see README "Security model, limits and single-tenant design"). Rate limits are held in memory per process: they reset on restart and assume one server process per hotel. Do not scale a hotel across multiple app containers without replacing them with shared storage.
+- Run one server/database per hotel; there is no in-app subscription billing or hosted multi-tenant provisioning. Bill pilots manually (see `PILOT_CHECKLIST.md`).
 
 ## 12. Test on real devices before go-live
-Automated checks here used emulated devices only. Before opening the doors, on the hotel's actual iPad and cheapest Android phone, over the hotel's actual internet:
+Automated checks here used emulated devices only. Before opening the doors, work through **PILOT_CHECKLIST.md** and, on the hotel's actual iPad and cheapest Android phone, over the hotel's actual internet:
 1. Open the https address, sign in, **Add to Home Screen**, open from the icon.
 2. Switch on aeroplane mode, take a booking and a cash payment, switch it off, and confirm the other device shows them within a minute.
 3. Turn on notifications and have a guest message arrive from a test guest link.

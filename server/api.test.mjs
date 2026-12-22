@@ -35,6 +35,7 @@ beforeAll(async () => {
   await new Promise((r) => fake.listen(0, r));
   fakeBase = `http://127.0.0.1:${fake.address().port}`;
   process.env.DB_FILE = ':memory:';
+  process.env.SETUP_TOKEN = 'test-setup-code';
   process.env.PAYSTACK_SECRET = 'sk_test_secret';
   process.env.PAYSTACK_BASE = fakeBase;
   process.env.PUBLIC_URL = 'https://hotel.test';
@@ -53,12 +54,15 @@ const charge = { id: 'e1', bookingId: booking.id, kind: 'charge', label: 'Room',
 let owner, fd, hk;
 
 describe('setup and login', () => {
-  it('sets up once, then logs in', async () => {
+  it('requires the one-time setup code once, then logs in', async () => {
     expect((await call('/api/status')).body.needsSetup).toBe(true);
-    const s = await call('/api/setup', { method: 'POST', body: { hotel: 'Test Hotel', name: 'Chioma', pin: '4821' } });
+    const wrong = await call('/api/setup', { method: 'POST', body: { hotel: 'Test Hotel', name: 'Chioma', pin: '4821', setupToken: 'not-the-code' } });
+    expect(wrong.status).toBe(403);
+    expect((await call('/api/status')).body.needsSetup).toBe(true);
+    const s = await call('/api/setup', { method: 'POST', body: { hotel: 'Test Hotel', name: 'Chioma', pin: '4821', setupToken: 'test-setup-code' } });
     expect(s.status).toBe(200);
     owner = s.body.token;
-    expect((await call('/api/setup', { method: 'POST', body: { name: 'x', pin: '1234' } })).status).toBe(409);
+    expect((await call('/api/setup', { method: 'POST', body: { name: 'x', pin: '1234', setupToken: 'test-setup-code' } })).status).toBe(409);
     expect((await call('/api/login', { method: 'POST', body: { name: 'Chioma', pin: '0000' } })).status).toBe(401);
     expect((await call('/api/login', { method: 'POST', body: { name: 'chioma', pin: '4821' } })).status).toBe(200);
     expect((await call('/api/me')).status).toBe(401);
@@ -99,6 +103,42 @@ describe('role enforcement on sync', () => {
     const tables = (r) => new Set(r.body.changes.map((c) => c.tbl));
     expect([...tables(await call('/api/sync/pull?since=0', { token: hk }))]).toEqual(['rooms']);
     expect(tables(await call('/api/sync/pull?since=0', { token: fd })).has('guests')).toBe(true);
+  });
+  it('rejects malformed records, bad money and dangling references, storing nothing', async () => {
+    const push = (token, ops) => call('/api/sync/push', { method: 'POST', token, body: { ops } });
+    const bad = [
+      { tbl: 'entries', rec: { ...charge, id: 'bad-negative', amount: -100, updatedAt: 60 } },
+      { tbl: 'entries', rec: { ...charge, id: 'bad-zero', amount: 0, updatedAt: 60 } },
+      { tbl: 'entries', rec: { ...charge, id: 'bad-float', amount: 10.5, updatedAt: 60 } },
+      { tbl: 'entries', rec: { ...charge, id: 'bad-kind', kind: 'refund', updatedAt: 60 } },
+      { tbl: 'entries', rec: { ...charge, id: 'bad-payment-method', kind: 'payment', method: 'crypto', updatedAt: 60 } },
+      { tbl: 'entries', rec: { ...charge, id: 'bad-booking', bookingId: 'no-such-booking', updatedAt: 60 } },
+      { tbl: 'entries', rec: { ...charge, id: 'bad-day', day: '2026-02-30', updatedAt: 60 } },
+      { tbl: 'rooms', rec: { ...room, id: 'bad-rate', number: '102', rate: -5, updatedAt: 60 } },
+      { tbl: 'rooms', rec: { ...room, id: 'bad-status', number: '103', status: 'haunted', updatedAt: 60 } },
+      { tbl: 'bookings', rec: { ...booking, id: 'bad-dates', checkIn: '2026-12-02', checkOut: '2026-12-02', updatedAt: 60 } },
+      { tbl: 'bookings', rec: { ...booking, id: 'bad-guest', guestId: 'nobody', updatedAt: 60 } },
+      { tbl: 'messages', rec: { id: 'bad-msg', bookingId: booking.id, channel: 'sms', to: 'abc', body: 'hi', status: 'queued', updatedAt: 60 } },
+      { tbl: 'messages', rec: { id: 'bad-msg2', bookingId: booking.id, channel: 'carrier-pigeon', to: '2348031234567', body: 'hi', status: 'queued', updatedAt: 60 } },
+      { tbl: 'config', rec: { id: 'block-1', kind: 'block', roomId: room.id, start: '2026-12-01', end: '2026-12-02', source: 'x', summary: 'x', updatedAt: 60 } },
+    ];
+    const r = await push(owner, bad);
+    expect(r.body.invalid).toBe(bad.length);
+    expect(r.body.applied).toBe(0);
+    const pulled = (await call('/api/sync/pull?since=0', { token: owner })).body.changes;
+    expect(pulled.some((c) => /^bad-/.test(c.rec.id))).toBe(false);
+  });
+  it('sanitises extra fields and treats an identical retry as stale, not a second write', async () => {
+    const push = (token, ops) => call('/api/sync/push', { method: 'POST', token, body: { ops } });
+    const op = { tbl: 'rooms', rec: { ...room, status: 'clean', junk: 'drop-me', updatedAt: 70 } };
+    const first = await push(owner, [op, op]);
+    expect(first.body).toMatchObject({ applied: 1, stale: 1, invalid: 0, denied: 0 });
+    const stored = (await call('/api/sync/pull?since=0', { token: owner })).body.changes.filter((c) => c.tbl === 'rooms' && c.rec.id === room.id).pop().rec;
+    expect(stored.status).toBe('clean');
+    expect(stored.junk).toBeUndefined();
+    expect((await push(owner, [op])).body.stale).toBe(1);
+    expect((await push(owner, [{ tbl: 'rooms', rec: { ...op.rec, status: 'dirty', updatedAt: 69 } }])).body.stale).toBe(1);
+    expect((await push(owner, [{ tbl: 'rooms', rec: { ...op.rec, status: 'dirty', updatedAt: 71 } }])).body.applied).toBe(1);
   });
 });
 

@@ -24,11 +24,11 @@ const plus = (n) => new Date(Date.now() + n * 864e5).toLocaleDateString('en-CA')
     });
   }).listen(FAKE);
 
-  const server = spawn('node', ['server/index.mjs'], { cwd: process.cwd(), env: { ...process.env, PORT, DB_FILE: DB, PAYSTACK_SECRET: 'sk_test_e2e', PAYSTACK_BASE: `http://127.0.0.1:${FAKE}`, PUBLIC_URL: `http://localhost:${PORT}` } });
+  const server = spawn('node', ['server/index.mjs'], { cwd: process.cwd(), env: { ...process.env, PORT, DB_FILE: DB, SETUP_TOKEN: 'e2e-setup-code', PAYSTACK_SECRET: 'sk_test_e2e', PAYSTACK_BASE: `http://127.0.0.1:${FAKE}`, PUBLIC_URL: `http://localhost:${PORT}` } });
   server.stderr.on('data', (d) => { const t = String(d); if (!/ExperimentalWarning|trace-warnings/.test(t)) process.stdout.write('[server!] ' + t); });
   await new Promise((r) => setTimeout(r, 1500));
   const url = `http://localhost:${PORT}`;
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
   const errors = [];
   const mk = async () => { const c = await browser.newContext({ viewport: { width: 390, height: 800 }, acceptDownloads: true }); const p = await c.newPage(); p.on('pageerror', (e) => errors.push(String(e))); return { c, p }; };
   const A = await mk(), B = await mk(), G = await mk();
@@ -37,6 +37,7 @@ const plus = (n) => new Date(Date.now() + n * 864e5).toLocaleDateString('en-CA')
   // 1 setup as owner
   await A.p.goto(url);
   await A.p.getByLabel(/^Hotel name/).fill('Imo Grand');
+  await A.p.getByLabel(/^Setup code/).fill('e2e-setup-code');
   await A.p.getByLabel(/^Your name/).fill('Chioma');
   await A.p.getByLabel(/^PIN/).fill('4821');
   await A.p.getByRole('button', { name: 'Create hotel' }).click();

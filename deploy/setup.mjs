@@ -2,6 +2,7 @@
 //   node deploy/setup.mjs            (asks)
 //   node deploy/setup.mjs --out .env (choose the file)
 import readline from 'node:readline/promises';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { stdin, stdout } from 'node:process';
 
@@ -30,6 +31,15 @@ if (fs.existsSync(out) && !(await yes(`${out} already exists. Replace it?`))) { 
 const env = {};
 env.DOMAIN = (await must('Web address for the hotel system, e.g. hotel.yourdomain.ng (no https://)', DOMAIN_RE, 'That does not look like a web address.')).toLowerCase();
 env.ADMIN_EMAIL = await must('Your email (used for the https certificate and alerts)', EMAIL_RE, 'That does not look like an email address.');
+const generatedCode = crypto.randomBytes(6).toString('hex');
+env.SETUP_TOKEN = await must(
+  'First-run setup code, 8 to 64 characters with no spaces (press Enter to use the generated one)',
+  /^\S{8,64}$/,
+  'Use 8 to 64 characters with no spaces.',
+  generatedCode,
+);
+env.SETUP_TOKEN = env.SETUP_TOKEN.trim();
+console.log(`  Setup code: ${env.SETUP_TOKEN}\n  You will enter this on the first visit to create the owner account. Keep it private.`);
 
 if (await yes('Take online card/transfer payments with Paystack?')) {
   const k = await must('Paystack secret key (starts sk_test_ or sk_live_)', /^sk_(test|live)_\w{10,}$/, 'Copy the secret key from Paystack > Settings > API Keys.');
@@ -53,5 +63,5 @@ if (await yes('Use the official WhatsApp Cloud API (paid by Meta per message)?')
 
 const text = Object.entries(env).map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
 fs.writeFileSync(out, text, { mode: 0o600 });
-console.log(`\nWrote ${out} (readable only by you). Keep it private.\n\nNext:\n  1. Point ${env.DOMAIN} at this server (DNS A record)\n  2. docker compose up -d --build\n  3. Open https://${env.DOMAIN} and create the hotel\n  4. Add this line to crontab -e for daily backups:\n     30 3 * * * cd ${process.cwd()} && docker compose exec -T app node deploy/backup.mjs /data/hotelpulse.db /data/backups 14\n`);
+console.log(`\nWrote ${out} (readable only by you). Keep it private.\n\nNext:\n  1. Point ${env.DOMAIN} at this server (DNS A record)\n  2. docker compose up -d --build\n  3. Open https://${env.DOMAIN}, enter the setup code (${env.SETUP_TOKEN}) and create the hotel\n  4. Add this line to crontab -e for daily backups:\n     30 3 * * * cd ${process.cwd()} && docker compose exec -T app node deploy/backup.mjs /data/hotelpulse.db /data/backups 14\n`);
 process.exit(0);

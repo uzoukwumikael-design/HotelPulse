@@ -12,24 +12,39 @@ let proc, base, owner;
 const procs = [];
 
 async function start(port) {
-  proc = spawn('node', ['server/index.mjs'], { cwd: root, env: { ...process.env, PORT: String(port), DB_FILE: live, HEALTH_KEY: 'k3y' }, stdio: 'ignore' });
+  proc = spawn('node', ['server/index.mjs'], { cwd: root, env: { ...process.env, PORT: String(port), DB_FILE: live, HEALTH_KEY: 'k3y', SETUP_TOKEN: 'ops-setup-code' }, stdio: 'ignore' });
   procs.push(proc);
   base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 50; i++) { try { if ((await fetch(base + '/api/health')).ok) return; } catch { /* not up yet */ } await new Promise((r) => setTimeout(r, 100)); }
   throw new Error('server did not start');
 }
-const stop = async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); };
+const stop = async () => {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = new Promise((r) => proc.once('exit', r));
+  proc.kill();
+  await exited;
+};
 const call = async (p, { method = 'GET', body, token } = {}) => {
   const r = await fetch(base + p, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
   return { status: r.status, body: await r.json().catch(() => ({})) };
 };
 const run = (script, ...args) => spawnSync('node', [script, ...args], { cwd: root, encoding: 'utf8' });
-afterAll(() => { procs.forEach((p) => p.kill()); fs.rmSync(dir, { recursive: true, force: true }); });
+afterAll(async () => {
+  for (const p of procs) {
+    if (p.exitCode !== null || p.signalCode !== null) continue;
+    const exited = new Promise((r) => p.once('exit', r));
+    p.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+  }
+  for (let i = 0; i < 20; i++) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); break; } catch { await new Promise((r) => setTimeout(r, 100)); }
+  }
+});
 
 describe('backup, restore and PIN recovery', () => {
   it('backs up a live database, then restores it and loses only what came after', async () => {
     await start(8831);
-    owner = (await call('/api/setup', { method: 'POST', body: { hotel: 'Imo Grand', name: 'Chioma', pin: '4821' } })).body.token;
+    owner = (await call('/api/setup', { method: 'POST', body: { hotel: 'Imo Grand', name: 'Chioma', pin: '4821', setupToken: 'ops-setup-code' } })).body.token;
     const room = (n) => ({ tbl: 'rooms', rec: { id: 'r' + n, number: String(n), type: 'S', rate: 100, status: 'clean', updatedAt: n } });
     await call('/api/sync/push', { method: 'POST', token: owner, body: { ops: [room(1), room(2)] } });
     const b = run('deploy/backup.mjs', live, path.join(dir, 'bk'), '3');

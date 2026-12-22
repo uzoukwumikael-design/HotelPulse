@@ -8,17 +8,17 @@ for (const x of ['', '-wal', '-shm']) { try { fs.unlinkSync(DB + x); } catch {} 
 const check = (n, ok, extra = '') => { global.fails = (global.fails || 0) + (ok ? 0 : 1); console.log((ok ? 'PASS ' : 'FAIL ') + n + (extra ? ' - ' + extra : '')); };
 const url = `http://localhost:${PORT}`;
 let server;
-const start = async () => { server = spawn('node', ['server/index.mjs'], { env: { ...process.env, PORT, DB_FILE: DB }, stdio: 'ignore' }); for (let i = 0; i < 50; i++) { try { if ((await fetch(url + '/api/health')).ok) return; } catch {} await new Promise((r) => setTimeout(r, 100)); } throw new Error('no start'); };
+const start = async () => { server = spawn('node', ['server/index.mjs'], { env: { ...process.env, PORT, DB_FILE: DB, SETUP_TOKEN: 'recovery-setup-code' }, stdio: 'ignore' }); for (let i = 0; i < 50; i++) { try { if ((await fetch(url + '/api/health')).ok) return; } catch {} await new Promise((r) => setTimeout(r, 100)); } throw new Error('no start'); };
 const stop = async () => { server.kill('SIGKILL'); await new Promise((r) => server.once('exit', r)); }; // SIGKILL = power cut, no clean shutdown
 
 (async () => {
   await start();
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
   const ctx = await browser.newContext({ viewport: { width: 390, height: 800 } });
   const p = await ctx.newPage();
   const errors = []; p.on('pageerror', (e) => errors.push(String(e)));
   await p.goto(url);
-  await p.getByLabel(/^Hotel name/).fill('Imo Grand'); await p.getByLabel(/^Your name/).fill('Chioma'); await p.getByLabel(/^PIN/).fill('4821');
+  await p.getByLabel(/^Hotel name/).fill('Imo Grand'); await p.getByLabel(/^Setup code/).fill('recovery-setup-code'); await p.getByLabel(/^Your name/).fill('Chioma'); await p.getByLabel(/^PIN/).fill('4821');
   await p.getByRole('button', { name: 'Create hotel' }).click(); await p.getByRole('navigation').waitFor();
   await p.getByRole('button', { name: 'Owner' }).click();
   await p.locator('summary', { hasText: 'Rooms and prices' }).click();

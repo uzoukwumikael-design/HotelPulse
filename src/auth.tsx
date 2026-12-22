@@ -44,7 +44,7 @@ export function AuthGate({ session, children }: { session: Session | null | unde
 
 function SignIn() {
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
-  const [f, setF] = useState({ hotel: '', name: '', pin: '' });
+  const [f, setF] = useState({ hotel: '', name: '', pin: '', setupToken: '' });
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -76,6 +76,7 @@ function SignIn() {
       <h2>{needsSetup ? 'Set up your hotel' : 'Sign in'}</h2>
       {err && <p className="errors" role="alert">{err}</p>}
       {needsSetup && <Field label="Hotel name"><input value={f.hotel} onChange={(e) => setF({ ...f, hotel: e.target.value })} /></Field>}
+      {needsSetup && <Field label="Setup code" hint="From your installer or the server console."><input value={f.setupToken} onChange={(e) => setF({ ...f, setupToken: e.target.value })} autoComplete="off" /></Field>}
       <Field label={needsSetup ? 'Your name (you will be the owner)' : 'Your name'}><input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} autoComplete="username" /></Field>
       <Field label="PIN" hint={needsSetup ? '4 to 8 digits. Do not share it.' : undefined}><input type="password" inputMode="numeric" value={f.pin} onChange={(e) => setF({ ...f, pin: e.target.value })} autoComplete="current-password" /></Field>
       <button className="btn primary block" disabled={busy}>{needsSetup ? 'Create hotel' : 'Sign in'}</button>

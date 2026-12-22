@@ -16,11 +16,12 @@ const pay = { id: 'e1', bookingId: 'bk1', kind: 'payment', method: 'cash', label
 
 beforeAll(async () => {
   process.env.DB_FILE = ':memory:';
+  process.env.SETUP_TOKEN = 'test-setup-code';
   process.env.PUSH_SUBJECT = '';
   srv = (await import('./index.mjs')).server;
   await new Promise((r) => srv.listen(0, r));
   base = `http://127.0.0.1:${srv.address().port}`;
-  owner = (await call('/api/setup', { method: 'POST', body: { hotel: 'Imo Grand', name: 'Chioma', pin: '4821' } })).body.token;
+  owner = (await call('/api/setup', { method: 'POST', body: { hotel: 'Imo Grand', name: 'Chioma', pin: '4821', setupToken: 'test-setup-code' } })).body.token;
   await call('/api/users', { method: 'POST', token: owner, body: { name: 'Emeka', role: 'frontdesk', pin: '1357' } });
   await call('/api/users', { method: 'POST', token: owner, body: { name: 'Ify', role: 'housekeeping', pin: '2468' } });
   fd = (await call('/api/login', { method: 'POST', body: { name: 'Emeka', pin: '1357' } })).body.token;

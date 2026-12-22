@@ -5,10 +5,12 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 // getBuiltinModule keeps bundlers and test runners from trying to resolve node:sqlite
 const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
 import { ROLES, TABLES, balanceOf, canRead, canWrite, checkPin, hashPin, lagosDay, makeLimiter, newToken, paystackSignatureOk, sha256, validPin } from './lib.mjs';
+import { validateRecord } from './validate.mjs';
 import { guestPageHtml } from './guestpage.mjs';
 import { describeOp } from './audit.mjs';
 import { buildSummary, incidentDeadlines, pushText, smsText, summaryDue } from './summary.mjs';
@@ -44,6 +46,19 @@ const kvSet = (k, v) => q('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(
 const hotelName = () => kvGet('hotel') || 'Hotel';
 const trustProxy = () => process.env.TRUST_PROXY === '1';
 const clientIp = (req) => (trustProxy() && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress;
+
+/* ---------------- First-run setup code ----------------
+ * Creating the first owner is gated by a code that is either set in .env
+ * (SETUP_TOKEN) or generated once at boot and printed to the server console.
+ * Only the configured value or its hash is compared, in constant time. */
+const envSetupToken = String(process.env.SETUP_TOKEN || '').trim();
+const bootSetupToken = envSetupToken.length >= 8 ? null : crypto.randomBytes(6).toString('hex');
+const setupTokenValue = envSetupToken.length >= 8 ? envSetupToken : bootSetupToken;
+function setupTokenOk(input) {
+  const a = crypto.createHash('sha256').update(String(input ?? '').trim()).digest();
+  const b = crypto.createHash('sha256').update(setupTokenValue).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 /* ---------------- Web push ---------------- */
 const pushSubject = () => process.env.PUSH_SUBJECT || (process.env.PUBLIC_URL?.startsWith('https://') ? process.env.PUBLIC_URL : '');
@@ -117,19 +132,24 @@ const auditCtx = {
   roomOf: (bookingId) => { const b = existing('bookings', bookingId); return b ? (existing('rooms', b.roomId)?.number ?? '?') : '?'; },
 };
 
-/** Last writer wins per record, after the role check. Returns 'applied' | 'stale' | 'denied' | 'invalid'. Notable changes are written to the activity log. */
-function applyOp(user, { tbl, rec }) {
-  if (!TABLES.includes(tbl) || !rec || typeof rec.id !== 'string' || typeof rec.updatedAt !== 'number') return 'invalid';
-  const old = existing(tbl, rec.id);
-  if (!canWrite(user.role, tbl, rec, old)) {
-    const d = describeOp({ user, tbl, rec, old, denied: true }, auditCtx);
-    if (d) audit(user, d.action, d.text, rec.updatedAt);
+/** Last writer wins per record, after schema validation and the role check. Returns 'applied' | 'stale' | 'denied' | 'invalid'. Notable changes are written to the activity log. */
+function applyOp(user, { tbl, rec } = {}) {
+  if (!TABLES.includes(tbl)) return 'invalid';
+  const exists = (t, id) => !!getRec.get(t, id);
+  const valid = validateRecord(tbl, rec, { exists });
+  if (!valid) return 'invalid';
+  const old = existing(tbl, valid.id);
+  if (!canWrite(user.role, tbl, valid, old)) {
+    const d = describeOp({ user, tbl, rec: valid, old, denied: true }, auditCtx);
+    if (d) audit(user, d.action, d.text, valid.updatedAt);
     return 'denied';
   }
-  if (old && old.updatedAt > rec.updatedAt) return 'stale';
-  const d = describeOp({ user, tbl, rec, old }, auditCtx);
-  store(tbl, rec);
-  if (d) audit(user, d.action, d.text, rec.updatedAt);
+  // Equal timestamps are an idempotent retry of the same op (or a conflict
+  // resolved in favour of the stored record), never a second write.
+  if (old && old.updatedAt >= valid.updatedAt) return 'stale';
+  const d = describeOp({ user, tbl, rec: valid, old }, auditCtx);
+  store(tbl, valid);
+  if (d) audit(user, d.action, d.text, valid.updatedAt);
   return 'applied';
 }
 
@@ -208,8 +228,29 @@ async function handleChargeSuccess(event) {
   return 'credited';
 }
 
+const dispatchingMessages = new Set();
+/** Sends a queued SMS / WhatsApp template once. Duplicate pushes are ignored while in flight. */
+async function dispatchQueuedMessage(rec) {
+  if (!rec || rec.status !== 'queued') return;
+  if (rec.channel !== 'sms' && rec.channel !== 'wa-api') return;
+  if (dispatchingMessages.has(rec.id)) return;
+  dispatchingMessages.add(rec.id);
+  try {
+    const result = rec.channel === 'sms'
+      ? await dispatchSms(rec)
+      : await sendWhatsappTemplate({ to: rec.to, kind: rec.kind, params: rec.params });
+    const latest = existing('messages', rec.id);
+    if (latest && latest.status === 'queued' && latest.updatedAt === rec.updatedAt) {
+      store('messages', { ...latest, ...result, updatedAt: Math.max(Date.now(), rec.updatedAt + 1) });
+    }
+  } finally {
+    dispatchingMessages.delete(rec.id);
+  }
+}
+
 /* ---------------- Auth ---------------- */
 const loginLimit = makeLimiter(6, 10 * 60 * 1000);
+const setupLimit = makeLimiter(10, 10 * 60 * 1000);
 const guestLimit = makeLimiter(40, 60 * 1000);
 const ipLimit = makeLimiter(30, 10 * 60 * 1000);
 
@@ -263,6 +304,7 @@ const summaryTick = async () => {
 
 /* ---------------- HTTP helpers ---------------- */
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json', '.json': 'application/json' };
+const gzipCache = new Map(); // file -> gzipped buffer, keyed by mtime/size
 function readBody(req, limit = 2_000_000) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -297,13 +339,33 @@ async function api(req, res, url) {
   /* public: setup and login */
   if (p === '/api/status') return send(res, 200, { needsSetup: q('SELECT COUNT(*) AS n FROM users').get().n === 0, hotel: hotelName(), payments: payEnabled() });
   if (p === '/api/setup' && m === 'POST') {
-    if (q('SELECT COUNT(*) AS n FROM users').get().n > 0) return send(res, 409, { error: 'Already set up.' });
+    if (!setupLimit(`setup:${clientIp(req)}`)) return send(res, 429, { error: 'Too many tries. Wait 10 minutes.' });
     const b = await json(req);
-    if (!b?.name?.trim() || !validPin(b.pin)) return send(res, 400, { error: 'Enter a name and a 4 to 8 digit PIN.' });
-    if (b.hotel?.trim()) kvSet('hotel', b.hotel.trim());
+    // From here to COMMIT there is no await: Node runs it as one atomic step,
+    // so two concurrent setup requests can never both create an owner.
+    if (q('SELECT COUNT(*) AS n FROM users').get().n > 0) return send(res, 409, { error: 'Already set up.' });
+    if (!setupTokenOk(b?.setupToken)) return send(res, 403, { error: 'Enter the setup code from your installer or server console.' });
+    const name = typeof b?.name === 'string' ? b.name.trim() : '';
+    const hotel = typeof b?.hotel === 'string' ? b.hotel.trim().slice(0, 80) : '';
+    if (!name || name.length > 60 || !validPin(b?.pin)) return send(res, 400, { error: 'Enter a name and a 4 to 8 digit PIN.' });
     const { salt, hash } = hashPin(b.pin);
-    const r = q('INSERT INTO users (name, role, salt, hash) VALUES (?, ?, ?, ?)').run(b.name.trim(), 'owner', salt, hash);
-    return send(res, 200, { token: openSession(Number(r.lastInsertRowid)), user: { name: b.name.trim(), role: 'owner' }, hotel: hotelName() });
+    let userId;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (q('SELECT COUNT(*) AS n FROM users').get().n > 0) {
+        db.exec('ROLLBACK');
+        return send(res, 409, { error: 'Already set up.' });
+      }
+      if (hotel) kvSet('hotel', hotel);
+      const r = q('INSERT INTO users (name, role, salt, hash) VALUES (?, ?, ?, ?)').run(name, 'owner', salt, hash);
+      userId = Number(r.lastInsertRowid);
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+    audit({ name, role: 'owner' }, 'setup', `${name} created the hotel "${hotelName()}" and became its owner.`);
+    return send(res, 200, { token: openSession(userId), user: { name, role: 'owner' }, hotel: hotelName() });
   }
   if (p === '/api/login' && m === 'POST') {
     const b = await json(req);
@@ -497,13 +559,14 @@ async function api(req, res, url) {
     for (const op of b.ops) {
       const r = applyOp(user, op);
       counts[r]++;
-      if (r === 'applied' && op.tbl === 'messages' && op.rec.channel === 'sms' && op.rec.status === 'queued') {
-        const result = await dispatchSms(op.rec);
-        store('messages', { ...op.rec, ...result, updatedAt: Math.max(Date.now(), op.rec.updatedAt + 1) });
-      }
-      if (r === 'applied' && op.tbl === 'messages' && op.rec.channel === 'wa-api' && op.rec.status === 'queued') {
-        const result = await sendWhatsappTemplate({ to: op.rec.to, kind: op.rec.kind, params: op.rec.params });
-        store('messages', { ...op.rec, ...result, updatedAt: Math.max(Date.now(), op.rec.updatedAt + 1) });
+      if (op && op.tbl === 'messages' && op.rec && typeof op.rec.id === 'string') {
+        const stored = existing('messages', op.rec.id);
+        // A retry of a still-queued message (e.g. server restarted before it
+        // was sent) is allowed to dispatch; a message already sent is not.
+        if ((r === 'applied' || r === 'stale') && stored && stored.status === 'queued'
+          && stored.updatedAt === op.rec.updatedAt && ['sms', 'wa-api'].includes(stored.channel)) {
+          await dispatchQueuedMessage(stored);
+        }
       }
     }
     return send(res, 200, counts);
@@ -546,7 +609,27 @@ export const server = http.createServer(async (req, res) => {
     let file = path.join(DIST, path.normalize(url.pathname).replace(/^(\.\.[/\\])+/, ''));
     if (!file.startsWith(DIST) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(DIST, 'index.html');
     if (!fs.existsSync(file)) return send(res, 404, 'Build the client first: npm run build', 'text/plain');
-    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', ...SECURE, 'cache-control': /\/(sw|workbox)[^/]*\.js$|index\.html$|\.webmanifest$/.test(file) ? 'no-cache' : 'public, max-age=3600' });
+    const ext = path.extname(file);
+    const type = MIME[ext] || 'application/octet-stream';
+    const stat = fs.statSync(file);
+    const compressible = /^(text\/|application\/(json|manifest\+json)|image\/svg\+xml)/.test(type);
+    const headers = {
+      'content-type': type, ...SECURE,
+      'cache-control': /\/(sw|workbox)[^/]*\.js$|index\.html$|\.webmanifest$/.test(file) ? 'no-cache' : 'public, max-age=3600',
+      vary: 'Accept-Encoding',
+    };
+    if (compressible && stat.size > 1024 && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+      const cached = gzipCache.get(file);
+      let buf;
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) buf = cached.buf;
+      else {
+        buf = gzipSync(fs.readFileSync(file));
+        gzipCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, buf });
+      }
+      res.writeHead(200, { ...headers, 'content-encoding': 'gzip', 'content-length': buf.length });
+      return res.end(buf);
+    }
+    res.writeHead(200, { ...headers, 'content-length': stat.size });
     fs.createReadStream(file).pipe(res);
   } catch (e) {
     console.error(e);
@@ -555,7 +638,17 @@ export const server = http.createServer(async (req, res) => {
 });
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  server.listen(PORT, () => console.log(`HotelPulse server on http://localhost:${PORT}`));
+  server.listen(PORT, () => {
+    console.log(`HotelPulse server on http://localhost:${PORT}`);
+    if (q('SELECT COUNT(*) AS n FROM users').get().n === 0) {
+      if (bootSetupToken) {
+        if (envSetupToken) console.log('[setup] SETUP_TOKEN is shorter than 8 characters; using a generated one-time code instead.');
+        console.log(`[setup] First-run setup code: ${bootSetupToken} (set SETUP_TOKEN in .env to choose your own)`);
+      } else {
+        console.log('[setup] First-run setup code is the SETUP_TOKEN value in .env.');
+      }
+    }
+  });
   setInterval(() => { void summaryTick(); }, 60 * 1000).unref();
   setInterval(() => { if (feedsGet().length) syncFeeds().catch((e) => console.warn('[ical]', e.message)); }, 30 * 60 * 1000).unref();
 }
